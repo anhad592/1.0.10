@@ -414,7 +414,9 @@ IMAGE_HINT = (
     "\n\nA SCREENSHOT/PHOTO is attached to this message (e.g. a WhatsApp order, a handwritten "
     "list or a bill). Read it carefully: find the party/customer name and every item line with its "
     "quantity. If the user wants an order (or the image is clearly an order), call create_order with "
-    "party_name and items=[{item_name, quantity}] copied from the image (quantity as integer pieces). "
+    "party_name and items=[{written_as, item_name, quantity}] — written_as = the item text EXACTLY as "
+    "written in the image, item_name = your best catalog guess (quantity as integer pieces). The server "
+    "auto-applies what it learned about how this party writes items. "
     "If the party name is not visible and the user did not type it, reply asking for the party name "
     "and list the items you read."
 )
@@ -540,6 +542,7 @@ async def agent_stream(
     db, user: Dict[str, Any], session_id: Optional[str], user_text: str,
     confirm_action_id: Optional[str] = None,
     image_base64: Optional[str] = None,
+    item_overrides: Optional[Dict[str, str]] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Main agent loop with tool-calling. Yields SSE-ready dicts:
         {type: session, session_id}
@@ -583,6 +586,17 @@ async def agent_stream(
             return
         tool = pending["tool"]
         args = pending["args"] or {}
+        if tool == "create_order" and item_overrides:
+            # user corrected the AI's item choice on the confirm banner → learn it
+            items = [dict(r) for r in args.get("items") or []]
+            for k, iid in item_overrides.items():
+                try:
+                    i = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= i < len(items) and iid and iid != items[i].get("item_id"):
+                    items[i]["item_id"], items[i]["corrected"] = iid, True
+            args = {**args, "items": items}
         # persist the user's confirmation message
         confirm_msg = user_text.strip() or f"Confirmed: {_tools.human_intent(tool, args)}"
         await _save_message(db, session_id, "user", confirm_msg)
@@ -654,10 +668,20 @@ async def agent_stream(
                 "args": args,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+            preview = None
+            if tool == "create_order":
+                preview = await _tools.preview_create_order(db, args)
+                if preview.get("rows"):
+                    # lock in the resolved items so Confirm creates exactly what was shown
+                    args = {**args, "items": [
+                        {"written_as": r["written_as"], "item_name": r["item_name"] or r["written_as"],
+                         "item_id": r["item_id"], "quantity": r["quantity"], "variant": r["variant"],
+                         "description": r["description"]} for r in preview["rows"]]}
+                    _PENDING[action_id]["args"] = args
             intent = _tools.human_intent(tool, args)
             pending_note = f"⚙️  Ready to: {intent}. Please confirm."
             yield {"type": "confirm", "action_id": action_id,
-                   "tool": tool, "args": args, "intent": intent}
+                   "tool": tool, "args": args, "intent": intent, "preview": preview}
             yield {"type": "reply_delta", "text": pending_note}
             msg = await _save_message(db, session_id, "assistant", pending_note)
             yield {"type": "done", "assistant_message_id": msg["id"]}

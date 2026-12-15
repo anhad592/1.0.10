@@ -432,41 +432,124 @@ async def tool_record_payment(
             f"Recorded payment of {_fmt_inr(amount)} from {cust.get('name')}."}
 
 
+# ---------------------------------------------------------------------------
+# Item-alias auto-learning: how each party WRITES an item → which item we
+# actually chose. Learned on every confirmed AI order; corrections weigh more.
+# ---------------------------------------------------------------------------
+def _norm_written(s: str) -> str:
+    s = re.sub(r"[^0-9a-z\u0900-\u097f]+", " ", str(s or "").lower())
+    return re.sub(r"\s+", " ", s).strip()
+
+
+async def _alias_lookup(db, customer_id: Optional[str], written: str) -> Optional[Dict[str, Any]]:
+    w = _norm_written(written)
+    if not w:
+        return None
+    if customer_id:
+        a = await db.ai_item_aliases.find_one({"customer_id": customer_id, "written_norm": w}, {"_id": 0}, sort=[("count", -1)])
+        if a:
+            return {**a, "scope": "party"}
+    a = await db.ai_item_aliases.find_one({"written_norm": w}, {"_id": 0}, sort=[("count", -1)])
+    return {**a, "scope": "global"} if a else None
+
+
+async def learn_alias(db, customer: Dict[str, Any], written: str, item: Dict[str, Any], corrected: bool = False) -> None:
+    w = _norm_written(written)
+    if not w or not item or not item.get("id"):
+        return
+    key = {"customer_id": customer.get("id"), "written_norm": w}
+    prev = await db.ai_item_aliases.find_one(key, {"_id": 0})
+    weight = 3 if corrected else 1
+    now = _now_iso()
+    if prev and prev.get("item_id") == item["id"]:
+        await db.ai_item_aliases.update_one(key, {"$inc": {"count": weight}, "$set": {"last_used": now, "written_as": written}})
+        return
+    # new mapping, or the user picked a different item → replace the old one
+    await db.ai_item_aliases.update_one(key, {"$set": {
+        **key, "party_name": customer.get("name"), "written_as": str(written).strip()[:200],
+        "item_id": item["id"], "item_name": item.get("name"), "count": weight,
+        "corrected": bool(corrected or prev), "last_used": now,
+        "replaced_item_name": (prev or {}).get("item_name"),
+    }, "$setOnInsert": {"id": str(uuid.uuid4()), "created_at": now}}, upsert=True)
+
+
+async def resolve_order_rows(db, cust: Dict[str, Any], items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Resolve each requested row to a real item: explicit item_id → learned
+    alias (party, then global) → fuzzy on AI's item_name → fuzzy on written."""
+    rows: List[Dict[str, Any]] = []
+    for idx, row in enumerate(items or []):
+        nm = str(row.get("item_name") or "").strip()
+        written = str(row.get("written_as") or "").strip() or nm
+        try:
+            qty = int(float(row.get("quantity") or 0))
+        except Exception:
+            qty = 0
+        it, source = None, "unresolved"
+        if row.get("item_id"):
+            it = await db.items.find_one({"id": row["item_id"]}, {"_id": 0})
+            source = "corrected" if row.get("corrected") else "chosen"
+        if not it:
+            al = await _alias_lookup(db, cust.get("id"), written)
+            if al:
+                it = await db.items.find_one({"id": al["item_id"]}, {"_id": 0})
+                source = "learned_party" if al["scope"] == "party" else "learned_global"
+        if not it and nm:
+            f = await _fuzzy_find_item(db, nm)
+            it = (await db.items.find_one({"id": f["id"]}, {"_id": 0})) if f else None
+            source = "ai_match" if it else source
+        if not it and written and written != nm:
+            f = await _fuzzy_find_item(db, written)
+            it = (await db.items.find_one({"id": f["id"]}, {"_id": 0})) if f else None
+            source = "ai_match" if it else source
+        rows.append({"index": idx, "written_as": written, "quantity": qty,
+                     "item_id": (it or {}).get("id"), "item_name": (it or {}).get("name"),
+                     "variant": (row.get("variant") or "").strip() or None,
+                     "description": row.get("description") or "",
+                     "corrected": bool(row.get("corrected")), "source": source})
+    return rows
+
+
+async def preview_create_order(db, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve before confirmation so the user can review / correct items."""
+    cust = await _fuzzy_find_customer(db, args.get("party_name") or "")
+    if not cust:
+        return {"party": None, "rows": []}
+    rows = await resolve_order_rows(db, cust, args.get("items") or [])
+    return {"party": cust.get("name"), "customer_id": cust["id"], "rows": rows}
+
+
 async def tool_create_order(
     db, party_name: str, items: List[Dict[str, Any]],
     notes: str = "", user: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """items: list of {item_name, quantity}"""
+    """items: list of {item_name, quantity, written_as?, item_id?, variant?}"""
     if not items:
         return {"ok": False, "message": "No items provided"}
     cust = await _fuzzy_find_customer(db, party_name)
     if not cust:
         return {"ok": False, "message": f"No customer matches '{party_name}'."}
+    rows = await resolve_order_rows(db, cust, items)
     resolved_items: List[Dict[str, Any]] = []
     unresolved: List[str] = []
-    for row in items:
-        nm = str(row.get("item_name") or "").strip()
-        qty = row.get("quantity") or 0
-        try:
-            qty = int(float(qty))
-        except Exception:
-            qty = 0
-        if not nm or qty <= 0:
+    learned: List[Dict[str, Any]] = []
+    for r in rows:
+        if r["quantity"] <= 0:
             continue
-        it = await _fuzzy_find_item(db, nm)
-        if not it:
-            unresolved.append(nm)
+        if not r["item_id"]:
+            unresolved.append(r["written_as"])
             continue
-        full = await db.items.find_one({"id": it["id"]}, {"_id": 0}) or it
-        variant = (row.get("variant") or "").strip() or await _last_variant(db, cust["id"], it["id"])
+        full = await db.items.find_one({"id": r["item_id"]}, {"_id": 0}) or {}
+        variant = r["variant"] or await _last_variant(db, cust["id"], r["item_id"])
         resolved_items.append({
             "product_name": full.get("product_name") or "",
-            "item_id": it["id"],
-            "item_name": full.get("name"),
-            "quantity": qty,
+            "item_id": r["item_id"],
+            "item_name": full.get("name") or r["item_name"],
+            "quantity": r["quantity"],
             "variant": variant or None,
-            "description": row.get("description") or "",
+            "description": r["description"],
         })
+        learned.append({"written": r["written_as"], "item": full or {"id": r["item_id"], "name": r["item_name"]},
+                        "corrected": r["corrected"]})
     if not resolved_items:
         return {"ok": False, "message": "None of the items could be matched.",
                 "unresolved": unresolved}
@@ -485,10 +568,38 @@ async def tool_create_order(
     }
     await db.orders.insert_one(dict(doc))
     doc.pop("_id", None)
+    # Auto-learning: remember how this party wrote each item → chosen item
+    for L in learned:
+        await learn_alias(db, cust, L["written"], L["item"], corrected=L["corrected"])
     total_pcs = sum(it["quantity"] for it in resolved_items)
     return {"ok": True, "order": doc, "unresolved": unresolved,
+            "learned_aliases": len(learned),
             "message": f"Created order for {cust.get('name')} with "
                        f"{len(resolved_items)} item(s) · {total_pcs} pcs."}
+
+
+async def tool_teach_item_alias(db, party_name: str, written_as: str, item_name: str) -> Dict[str, Any]:
+    """User correction in chat: 'when PARTY writes X they mean ITEM'."""
+    cust = await _fuzzy_find_customer(db, party_name) if party_name else None
+    it = await _fuzzy_find_item(db, item_name)
+    if not it:
+        return {"ok": False, "message": f"No item matches '{item_name}'."}
+    full = await db.items.find_one({"id": it["id"]}, {"_id": 0}) or it
+    if cust:
+        await learn_alias(db, cust, written_as, full, corrected=True)
+    else:
+        await learn_alias(db, {"id": None, "name": None}, written_as, full, corrected=True)
+    return {"ok": True, "message": f"Learned: when {cust.get('name') if cust else 'any party'} writes "
+                                   f"'{written_as}' → {full.get('name')}."}
+
+
+async def tool_list_item_aliases(db, party_name: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
+    flt: Dict[str, Any] = {}
+    if party_name:
+        cust = await _fuzzy_find_customer(db, party_name)
+        flt["customer_id"] = cust["id"] if cust else "__none__"
+    rows = await db.ai_item_aliases.find(flt, {"_id": 0, "party_name": 1, "written_as": 1, "item_name": 1, "count": 1, "corrected": 1}).sort("count", -1).to_list(max(1, int(limit or 50)))
+    return {"ok": True, "count": len(rows), "aliases": rows}
 
 
 async def tool_add_customer(
@@ -697,7 +808,8 @@ async def tool_get_party_history(db, party_name: str, limit: int = 25) -> Dict[s
     for r in rows:
         r["variants"] = ", ".join(f"{k} ({v}x)" for k, v in sorted(r["variants"].items(), key=lambda kv: -kv[1])) or "-"
     notes = await db.ai_memory.find({"customer_id": cust["id"]}, {"_id": 0, "note": 1, "item_name": 1, "created_at": 1}).sort("created_at", -1).to_list(30)
-    return {"ok": True, "party": cust.get("name"), "orders_count": n_orders, "distinct_items": len(agg),
+    aliases = await db.ai_item_aliases.find({"customer_id": cust["id"]}, {"_id": 0, "written_as": 1, "item_name": 1, "count": 1}).sort("count", -1).to_list(40)
+    return {"ok": True, "party": cust.get("name"), "orders_count": n_orders, "learned_item_names": aliases, "distinct_items": len(agg),
             "preferences": cust.get("preferences") or {}, "items": rows, "saved_notes": notes}
 
 
@@ -860,11 +972,23 @@ TOOL_SPECS: List[Dict[str, Any]] = [
         "is_write": False,
     },
     {
+        "name": "teach_item_alias",
+        "description": "Learn a correction: when a party writes an item a certain way, which catalog item it really is (e.g. user says 'AI ne galat item liya, X ka matlab Y hai'). Saves immediately.",
+        "args": {"party_name": "string (optional; omit = applies to all parties)", "written_as": "string (how the party writes it)", "item_name": "string (correct catalog item)"},
+        "is_write": False,
+    },
+    {
+        "name": "list_item_aliases",
+        "description": "Show what the assistant has learned about how parties write item names.",
+        "args": {"party_name": "string (optional)", "limit": "integer (default 50)"},
+        "is_write": False,
+    },
+    {
         "name": "create_order",
         "description": "WRITE: create a new Pending order for a customer. Requires user confirmation. items = [{item_name, quantity}].",
         "args": {
             "party_name": "string (required)",
-            "items": "array of {item_name:string, quantity:integer, variant:string (optional; omit to reuse the party's last type)}",
+            "items": "array of {written_as:string (EXACTLY how the party wrote it, e.g. 'activa stnd blk'), item_name:string (your best guess of the catalog item), quantity:integer, variant:string (optional; omit to reuse the party's last type)}. The server first applies learned party aliases, so always send written_as.",
             "notes": "string (optional)",
         },
         "is_write": True,
@@ -899,6 +1023,8 @@ _TOOL_FUNCS: Dict[str, Callable] = {
     "record_payment": tool_record_payment,
     "create_order": tool_create_order,
     "call_api": tool_call_api,
+    "teach_item_alias": tool_teach_item_alias,
+    "list_item_aliases": tool_list_item_aliases,
     "get_party_history": tool_get_party_history,
     "get_item_buyers": tool_get_item_buyers,
     "save_memory": tool_save_memory,
@@ -944,6 +1070,7 @@ _PAGE_BY_TOOL = {
     "get_product_info": ("products", "orders", "newOrder"), "list_overdue_parties": ("customers",),
     "get_party_history": ("orders", "customers"), "get_item_buyers": ("orders", "products"),
     "record_payment": ("customers", "dispatchLedger"), "create_order": ("orders", "newOrder"),
+    "teach_item_alias": ("orders", "newOrder"), "list_item_aliases": ("orders", "newOrder"),
     "add_customer": ("customers",), "mark_dispatch_delivered": ("dispatch", "dispatchLedger", "orders"),
 }
 

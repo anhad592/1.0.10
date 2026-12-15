@@ -25,6 +25,103 @@ import { toast } from "sonner";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
+const SOURCE_LABEL = {
+  learned_party: "learned (this party)",
+  learned_global: "learned",
+  ai_match: "AI guess",
+  chosen: "AI guess",
+  corrected: "corrected",
+  unresolved: "not found",
+};
+
+/** One order line on the confirm banner: what the party wrote → item the AI
+ *  chose, with a "Change" search so the user can correct it (AI learns). */
+function OrderPreviewRow({ row, override, customerId, onPick }) {
+  const [editing, setEditing] = useState(false);
+  const [q, setQ] = useState("");
+  const [results, setResults] = useState([]);
+  useEffect(() => {
+    if (!editing || q.trim().length < 2) {
+      setResults([]);
+      return undefined;
+    }
+    const h = setTimeout(async () => {
+      try {
+        const { data } = await api.get("/items/search", {
+          params: { q: q.trim(), limit: 8, customer_id: customerId || undefined },
+        });
+        setResults(Array.isArray(data) ? data : data.items || []);
+      } catch (_) {
+        setResults([]);
+      }
+    }, 250);
+    return () => clearTimeout(h);
+  }, [q, editing, customerId]);
+  const name = override ? override.item_name : row.item_name;
+  const src = override ? "corrected" : row.source;
+  return (
+    <div className="rounded border border-amber-200 bg-white px-2 py-1.5" data-testid={`ai-order-row-${row.index}`}>
+      <div className="flex items-start gap-2">
+        <div className="flex-1 min-w-0">
+          <div className="text-[10px] text-slate-500 truncate" data-testid={`ai-order-row-written-${row.index}`}>
+            Party wrote: “{row.written_as}”
+          </div>
+          <div className={`text-xs font-semibold ${name ? "text-slate-900" : "text-red-600"}`} data-testid={`ai-order-row-item-${row.index}`}>
+            {name || "No matching item"} <span className="font-normal text-slate-500">× {row.quantity}</span>
+          </div>
+          <span
+            className={`inline-block mt-0.5 text-[9px] px-1 rounded ${
+              src === "corrected" ? "bg-emerald-100 text-emerald-700"
+                : src && src.startsWith("learned") ? "bg-blue-100 text-blue-700"
+                : src === "unresolved" ? "bg-red-100 text-red-700" : "bg-slate-100 text-slate-600"
+            }`}
+            data-testid={`ai-order-row-source-${row.index}`}
+          >
+            {SOURCE_LABEL[src] || src}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setEditing((v) => !v)}
+          className="text-[11px] font-semibold text-blue-700 hover:underline shrink-0"
+          data-testid={`ai-order-row-change-btn-${row.index}`}
+        >
+          {editing ? "Close" : "Change"}
+        </button>
+      </div>
+      {editing && (
+        <div className="mt-1.5">
+          <Input
+            autoFocus
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Search correct item…"
+            className="h-7 text-xs"
+            data-testid={`ai-order-row-search-${row.index}`}
+          />
+          <div className="max-h-32 overflow-y-auto mt-1">
+            {results.map((it) => (
+              <button
+                key={it.id}
+                type="button"
+                onClick={() => {
+                  onPick({ item_id: it.id, item_name: it.name });
+                  setEditing(false);
+                  setQ("");
+                }}
+                className="block w-full text-left text-xs px-2 py-1 hover:bg-amber-100 rounded"
+                data-testid={`ai-order-row-option-${row.index}-${it.id}`}
+              >
+                {it.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Downscale a picked/pasted screenshot to max 2048px JPEG → data URL. */
 function readImageFile(file) {
   return new Promise((resolve, reject) => {
@@ -90,6 +187,7 @@ export default function AIChatbot() {
   const [loadingSession, setLoadingSession] = useState(false);
   const [listening, setListening] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState(null);
+  const [itemOverrides, setItemOverrides] = useState({}); // row index -> {item_id,item_name}
   const [attachedImage, setAttachedImage] = useState(null); // data URL
   const fileRef = useRef(null);
 
@@ -270,11 +368,13 @@ export default function AIChatbot() {
               ]);
             } else if (evt.type === "confirm") {
               sawConfirm = true;
+              setItemOverrides({});
               setPendingConfirm({
                 action_id: evt.action_id,
                 tool: evt.tool,
                 args: evt.args,
                 intent: evt.intent,
+                preview: evt.preview || null,
               });
             } else if (evt.type === "reply_delta") {
               assistantText += evt.text || "";
@@ -342,7 +442,11 @@ export default function AIChatbot() {
   const confirmPending = async () => {
     if (!pendingConfirm || streaming) return;
     const p = pendingConfirm;
+    const overrides = Object.fromEntries(
+      Object.entries(itemOverrides).map(([k, v]) => [k, v.item_id]),
+    );
     setPendingConfirm(null);
+    setItemOverrides({});
     setMessages((prev) => [
       ...prev,
       {
@@ -356,6 +460,7 @@ export default function AIChatbot() {
       session_id: activeSessionId,
       message: `Confirmed: ${p.intent}`,
       confirm_action_id: p.action_id,
+      ...(Object.keys(overrides).length ? { item_overrides: overrides } : {}),
     });
   };
 
@@ -538,6 +643,23 @@ export default function AIChatbot() {
                   <div className="mt-0.5 leading-snug">{pendingConfirm.intent}</div>
                 </div>
               </div>
+              {pendingConfirm.preview?.rows?.length > 0 && (
+                <div className="mb-2 space-y-1.5 max-h-56 overflow-y-auto" data-testid="ai-order-preview">
+                  <div className="text-[10px] text-slate-600">
+                    {pendingConfirm.preview.party} — check items. If the AI picked the wrong one, press
+                    “Change”; it will remember for this party next time.
+                  </div>
+                  {pendingConfirm.preview.rows.map((r) => (
+                    <OrderPreviewRow
+                      key={r.index}
+                      row={r}
+                      customerId={pendingConfirm.preview.customer_id}
+                      override={itemOverrides[r.index]}
+                      onPick={(v) => setItemOverrides((prev) => ({ ...prev, [r.index]: v }))}
+                    />
+                  ))}
+                </div>
+              )}
               <div className="flex gap-2">
                 <Button
                   onClick={confirmPending}

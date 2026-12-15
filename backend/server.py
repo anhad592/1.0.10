@@ -8320,6 +8320,7 @@ class AIChatRequest(BaseModel):
     message: str = ""
     confirm_action_id: Optional[str] = None
     image_base64: Optional[str] = None  # optional screenshot (raw base64 or data URL)
+    item_overrides: Optional[Dict[str, str]] = None  # confirm: row index -> corrected item_id
 
 
 class AICancelRequest(BaseModel):
@@ -8351,6 +8352,7 @@ async def ai_chat_stream(
                 db, user, body.session_id, body.message,
                 confirm_action_id=body.confirm_action_id,
                 image_base64=body.image_base64,
+                item_overrides=body.item_overrides,
             ):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as e:
@@ -9901,6 +9903,8 @@ _PERF_INDEXES = {
     "notifications": ["user_id"],
     "login_attestations": ["user_id", "created_at"],
     "order_activity": ["order_id"],
+    "ai_item_aliases": ["customer_id", "written_norm"],
+    "ai_memory": ["customer_id", "created_at"],
 }
 
 
