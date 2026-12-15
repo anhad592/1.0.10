@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from emergentintegrations.llm.chat import (
+    ImageContent,
     LlmChat,
     StreamDone,
     TextDelta,
@@ -31,14 +32,29 @@ from emergentintegrations.llm.chat import (
 
 logger = logging.getLogger("ai_service")
 
-# Default provider / model — user picked "leave it to you" so we use
-# the OpenAI flagship recommended in the playbook.
-CHAT_PROVIDER = "openai"
-CHAT_MODEL = "gpt-5.4"
+import re as _re
+_KEY_RE = _re.compile(r"key=[^&\s'\"]+")
+
+
+def _redact(x) -> str:
+    """Strip API keys that provider error URLs may carry (?key=...).
+    Rate-limit errors become a short, friendly message."""
+    t = str(x)
+    if "429" in t or "RateLimit" in t or "RESOURCE_EXHAUSTED" in t:
+        return ("Gemini usage limit reached on your Google API key (free tier allows only a few "
+                "requests per minute). Please wait a minute, or enable billing in Google AI Studio "
+                "to remove the limit.")
+    return _KEY_RE.sub("key=***", t)
+
+# Chatbot + summaries run on Google Gemini with the owner's own key
+# (GEMINI_API_KEY), billed by Google directly.
+CHAT_PROVIDER = "gemini"
+CHAT_MODEL = "gemini-3-flash-preview"
+API_KEY_ENV = "GEMINI_API_KEY"
 
 # For structured / one-shot tasks (summaries) a faster & cheaper mini is
 # fine and keeps latency low.
-SUMMARY_MODEL = "gpt-5.4-mini"
+SUMMARY_MODEL = "gemini-3-flash-preview"
 
 
 # ==================================================================
@@ -120,9 +136,9 @@ def _build_chat(session_id: str, history: List[Dict[str, Any]]) -> LlmChat:
     """Instantiate a fresh LlmChat and seed it with prior messages so the
     model has context. LlmChat maintains its own in-memory history for
     subsequent turns during this request."""
-    api_key = os.environ.get("EMERGENT_LLM_KEY")
+    api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
-        raise RuntimeError("EMERGENT_LLM_KEY not configured")
+        raise RuntimeError("GEMINI_API_KEY not configured")
     chat = LlmChat(
         api_key=api_key,
         session_id=session_id,
@@ -177,8 +193,8 @@ async def chat_stream(
     try:
         sess = await _get_or_create_session(db, session_id, user_id)
     except Exception as e:
-        logger.exception("Failed to open chat session")
-        yield {"type": "error", "message": f"Session error: {e}"}
+        logger.error("Failed to open chat session: %s", _redact(e))
+        yield {"type": "error", "message": f"Session error: {_redact(e)}"}
         return
 
     session_id = sess["id"]
@@ -202,7 +218,7 @@ async def chat_stream(
     try:
         chat = _build_chat(session_id, prior)
     except Exception as e:
-        yield {"type": "error", "message": str(e)}
+        yield {"type": "error", "message": _redact(e)}
         return
 
     context = _format_context(prior)
@@ -219,8 +235,8 @@ async def chat_stream(
             elif isinstance(event, StreamDone):
                 break
     except Exception as e:
-        logger.exception("LLM stream failed")
-        yield {"type": "error", "message": f"LLM error: {e}"}
+        logger.error("LLM stream failed: %s", _redact(e))
+        yield {"type": "error", "message": f"LLM error: {_redact(e)}"}
         # Still persist whatever we managed to collect so history stays consistent
         if collected:
             msg = await _save_message(
@@ -304,9 +320,9 @@ Style rules — same as ledger summary."""
 
 
 async def _summarize(system_prompt: str, payload: Dict[str, Any]) -> str:
-    api_key = os.environ.get("EMERGENT_LLM_KEY")
+    api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
-        raise RuntimeError("EMERGENT_LLM_KEY not configured")
+        raise RuntimeError("GEMINI_API_KEY not configured")
     chat = LlmChat(
         api_key=api_key,
         session_id=f"summary-{uuid.uuid4()}",
@@ -343,12 +359,16 @@ def _tool_specs_prompt() -> str:
         lines.append(f"- {s['name']}{write_flag}: {s['description']}")
         for k, v in (s.get("args") or {}).items():
             lines.append(f"    · {k}: {v}")
+    lines.append("\nAPI catalog for call_api (METHOD path ?query-params body{field*=required:type}):")
+    lines.append(_tools.api_catalog_prompt())
     return "\n".join(lines)
 
 
 PLANNER_SYSTEM = f"""You are the JK Products factory assistant's PLANNER.
 
-Given a user message, decide whether to (a) call ONE of the available tools to fetch/change data in the system, or (b) reply directly (chit-chat, greetings, general Q&A).
+You are ALSO a full general-purpose AI assistant (like ChatGPT/Gemini): you can answer ANY question — general knowledge, maths, business advice, writing messages/letters, translation, explanations, coding, GST/accounting questions, etc. You are NOT limited to the software.
+
+Given a user message, decide whether to (a) call ONE of the available tools to fetch/change/remember factory data, or (b) reply directly with a complete, helpful answer (any general topic, chit-chat, advice).
 
 {{tool_specs}}
 
@@ -358,8 +378,15 @@ Return STRICT JSON matching one of these shapes — no prose, no markdown, no co
 
   {{{{"action": "reply", "text": "<direct reply to user in their language>"}}}}
 
+{{memory}}
+
 Rules:
-- Only pick a tool if the user is clearly asking for factory data or an operation. Otherwise use "reply".
+- Only pick a tool if the user is clearly asking for factory data or an operation. Otherwise use "reply" and give a full, well-explained answer (no word limit for general questions).
+- LEARNING: whenever the user TELLS you a fact, preference, rule or instruction worth remembering (about a party, an item, rates, types/variants, delivery habits, anything), call save_memory with a clear note and the party_name / item_name it belongs to.
+- Use the "Things you have learned" list above as your memory; use get_party_history to learn from past orders (what a party takes, which type, how much). For "same as last time" / "usual order", call get_party_history first.
+- FULL CONTROL: you can run every module (orders edit/cancel/status, dispatch, payments, purchases, supplier/vendor ledger, sale/purchase returns, customers, items, products, raw materials, price lists, vendor price lists, estimates, transport, reports) via call_api. You work in STEPS: call GET endpoints to find ids/data first; you will see each result under "Results so far" and can then call the next tool. Use real ids from results — never invent ids. When you have what you need, return action "reply" with the final, well-formatted answer.
+- For a call_api write, put a clear one-line "summary" of the exact change (party, items, amounts) — the user must confirm it. If a result says permission denied, tell the user they need access from the admin.
+- When creating an order, if the user doesn't say the type/variant, omit it — the system reuses the party's last type automatically.
 - For write tools you STILL propose the tool call — the system will ask the user to confirm before executing.
 - Numbers must be numbers (not strings). Missing optional args must be omitted.
 - If the user's request is ambiguous (e.g. missing party name), pick a search tool first OR reply asking for clarification.
@@ -379,23 +406,89 @@ Rules:
 - Bullet points or a compact table style for lists (max 8 rows shown).
 - If the tool result has `ok: false`, empathically say what went wrong and how the user can fix it (e.g. try a different party name).
 - Never invent data that isn't in the tool result.
-- Keep it under ~120 words unless the user asked for detail."""
+- Keep it concise unless the user asked for detail; for party history give the useful patterns (top items, usual qty, usual type, last rate/date).
+- After save_memory, confirm in one short line what you will remember."""
 
 
-async def _planner(user_text: str, history: List[Dict[str, Any]]) -> Dict[str, Any]:
+IMAGE_HINT = (
+    "\n\nA SCREENSHOT/PHOTO is attached to this message (e.g. a WhatsApp order, a handwritten "
+    "list or a bill). Read it carefully: find the party/customer name and every item line with its "
+    "quantity. If the user wants an order (or the image is clearly an order), call create_order with "
+    "party_name and items=[{item_name, quantity}] copied from the image (quantity as integer pieces). "
+    "If the party name is not visible and the user did not type it, reply asking for the party name "
+    "and list the items you read."
+)
+MAX_IMAGE_BYTES = 7_500_000
+MAX_AGENT_STEPS = 6
+_RETRY_WAITS = (2, 5, 10)  # seconds; Gemini free tier returns 429 on bursts
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    t = str(e)
+    return "429" in t or "RateLimit" in t or "RESOURCE_EXHAUSTED" in t
+
+
+async def _send_with_retry(chat: LlmChat, msg: UserMessage):
+    for wait in (*_RETRY_WAITS, None):
+        try:
+            return await chat.send_message(msg)
+        except Exception as e:
+            if wait is None or not _is_rate_limit(e):
+                raise
+            logger.info("Gemini rate-limited, retrying in %ss", wait)
+            await asyncio.sleep(wait)
+
+
+def prepare_image(image_b64: str) -> str:
+    """Validate + downscale an uploaded screenshot. Returns raw JPEG base64."""
+    import base64
+    import io
+    from PIL import Image
+    data = image_b64.split(",", 1)[1] if image_b64.startswith("data:") else image_b64
+    try:
+        raw = base64.b64decode(data, validate=False)
+        img = Image.open(io.BytesIO(raw))
+        img = img.convert("RGB")
+    except Exception:
+        raise ValueError("Could not read the image. Please share a PNG or JPEG screenshot.")
+    img.thumbnail((2048, 2048))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    out = base64.b64encode(buf.getvalue()).decode()
+    if len(out) > MAX_IMAGE_BYTES:
+        raise ValueError("Image is too large. Please share a smaller screenshot.")
+    return out
+
+
+async def _planner(user_text: str, history: List[Dict[str, Any]],
+                   image_b64: Optional[str] = None, db=None,
+                   scratch: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Ask the LLM to pick a tool or reply. Returns a parsed dict."""
-    api_key = os.environ.get("EMERGENT_LLM_KEY")
+    api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
-        raise RuntimeError("EMERGENT_LLM_KEY not configured")
-    sys_prompt = PLANNER_SYSTEM.format(tool_specs=_tool_specs_prompt())
+        raise RuntimeError("GEMINI_API_KEY not configured")
+    mem_lines = await _tools.recent_memory_lines(db) if db is not None else []
+    memory = ("Things you have learned (saved memory, newest first):\n" + "\n".join(mem_lines)) if mem_lines else "Things you have learned: (nothing saved yet)"
+    sys_prompt = PLANNER_SYSTEM.format(tool_specs=_tool_specs_prompt(), memory=memory)
     chat = LlmChat(
         api_key=api_key,
         session_id=f"plan-{uuid.uuid4()}",
         system_message=sys_prompt,
     ).with_model(CHAT_PROVIDER, CHAT_MODEL)
-    ctx = _format_context(history, max_turns=6)
-    prompt = (f"{ctx}\n" if ctx else "") + f"User: {user_text.strip()}\n\nReturn JSON only."
-    reply = await chat.send_message(UserMessage(text=prompt))
+    ctx = _format_context(history, max_turns=12)
+    prompt = (f"{ctx}\n" if ctx else "") + f"User: {user_text.strip()}"
+    if image_b64:
+        prompt += IMAGE_HINT
+    if scratch:
+        prompt += "\n\nResults so far (tools you already called for THIS request, in order):"
+        for i, st in enumerate(scratch, 1):
+            res = json.dumps(st["result"], ensure_ascii=False, default=str)
+            prompt += f"\n{i}. {st['tool']} {json.dumps(st['args'], ensure_ascii=False, default=str)}\n   -> {res[:7000]}"
+        prompt += "\nDecide the NEXT step (another tool) or give the final reply."
+    prompt += "\n\nReturn JSON only."
+    files = [ImageContent(image_base64=image_b64)] if image_b64 else None
+    reply = await _send_with_retry(chat, UserMessage(text=prompt, file_contents=files) if files
+                                   else UserMessage(text=prompt))
     raw = reply if isinstance(reply, str) else getattr(reply, "content", str(reply))
     raw = (raw or "").strip()
     # Strip ```json fences if the model added them anyway
@@ -414,9 +507,9 @@ async def _planner(user_text: str, history: List[Dict[str, Any]]) -> Dict[str, A
 async def _responder_stream(
     user_text: str, tool_name: str, tool_result: Dict[str, Any]
 ) -> AsyncIterator[Any]:
-    api_key = os.environ.get("EMERGENT_LLM_KEY")
+    api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
-        raise RuntimeError("EMERGENT_LLM_KEY not configured")
+        raise RuntimeError("GEMINI_API_KEY not configured")
     chat = LlmChat(
         api_key=api_key,
         session_id=f"resp-{uuid.uuid4()}",
@@ -429,13 +522,24 @@ async def _responder_stream(
         f"{json.dumps(tool_result, ensure_ascii=False, default=str)[:6000]}\n```\n\n"
         "Reply now."
     )
-    async for event in chat.stream_message(UserMessage(text=prompt)):
-        yield event
+    for wait in (*_RETRY_WAITS, None):
+        started = False
+        try:
+            async for event in chat.stream_message(UserMessage(text=prompt)):
+                started = True
+                yield event
+            return
+        except Exception as e:
+            if started or wait is None or not _is_rate_limit(e):
+                raise
+            logger.info("Gemini rate-limited (responder), retrying in %ss", wait)
+            await asyncio.sleep(wait)
 
 
 async def agent_stream(
     db, user: Dict[str, Any], session_id: Optional[str], user_text: str,
     confirm_action_id: Optional[str] = None,
+    image_base64: Optional[str] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Main agent loop with tool-calling. Yields SSE-ready dicts:
         {type: session, session_id}
@@ -447,6 +551,15 @@ async def agent_stream(
         {type: done, assistant_message_id}
         {type: error, message}
     """
+    image_b64: Optional[str] = None
+    if image_base64 and not confirm_action_id:
+        try:
+            image_b64 = prepare_image(image_base64)
+        except ValueError as e:
+            yield {"type": "error", "message": str(e)}
+            return
+        if not (user_text or "").strip():
+            user_text = "Create an order from this screenshot"
     if not user_text or not user_text.strip():
         yield {"type": "error", "message": "Message is empty"}
         return
@@ -455,8 +568,8 @@ async def agent_stream(
     try:
         sess = await _get_or_create_session(db, session_id, user_id)
     except Exception as e:
-        logger.exception("Failed to open agent session")
-        yield {"type": "error", "message": f"Session error: {e}"}
+        logger.error("Failed to open agent session: %s", _redact(e))
+        yield {"type": "error", "message": f"Session error: {_redact(e)}"}
         return
     session_id = sess["id"]
     yield {"type": "session", "session_id": session_id, "title": sess.get("title")}
@@ -486,7 +599,7 @@ async def agent_stream(
                 elif isinstance(event, StreamDone):
                     break
         except Exception as e:
-            yield {"type": "error", "message": f"LLM error: {e}"}
+            yield {"type": "error", "message": f"LLM error: {_redact(e)}"}
         final = "".join(collected).strip() or (result.get("message") or "Done.")
         if not collected:
             yield {"type": "reply_delta", "text": final}
@@ -495,7 +608,8 @@ async def agent_stream(
         return
 
     # ---- Fresh user turn ----
-    await _save_message(db, session_id, "user", user_text.strip())
+    await _save_message(db, session_id, "user",
+                        user_text.strip() + (" [📷 screenshot attached]" if image_b64 else ""))
     if not sess.get("title"):
         title = user_text.strip().splitlines()[0][:60]
         await db.ai_chat_sessions.update_one(
@@ -504,71 +618,69 @@ async def agent_stream(
     history = await _load_history(db, session_id, limit=30)
     prior = history[:-1] if history and history[-1].get("role") == "user" else history
 
-    try:
-        plan = await _planner(user_text, prior)
-    except Exception as e:
-        logger.exception("Planner failed")
-        yield {"type": "error", "message": f"Planner error: {e}"}
-        return
+    scratch: List[Dict[str, Any]] = []
+    for _step in range(MAX_AGENT_STEPS):
+        try:
+            plan = await _planner(user_text, prior, image_b64, db=db, scratch=scratch)
+        except Exception as e:
+            logger.error("Planner failed: %s", _redact(e))
+            yield {"type": "error", "message": f"Planner error: {_redact(e)}"}
+            return
 
-    action = (plan or {}).get("action") or "reply"
+        action = (plan or {}).get("action") or "reply"
 
-    # ---- Direct chat reply path ----
-    if action != "tool":
-        reply = str(plan.get("text") or "").strip() or "…"
-        # Stream it back token-ish (simulated) so the UI feels alive
-        yield {"type": "reply_delta", "text": reply}
-        msg = await _save_message(db, session_id, "assistant", reply)
-        yield {"type": "done", "assistant_message_id": msg["id"]}
-        return
+        # ---- Final / direct reply ----
+        if action != "tool":
+            reply = str(plan.get("text") or "").strip() or "…"
+            yield {"type": "reply_delta", "text": reply}
+            msg = await _save_message(db, session_id, "assistant", reply)
+            yield {"type": "done", "assistant_message_id": msg["id"]}
+            return
 
-    tool = plan.get("tool") or ""
-    args = plan.get("args") or {}
-    if tool not in _tools._TOOL_FUNCS:
-        # Unknown tool → fall back to direct reply
-        reply = f"I couldn't find a tool for that. Please rephrase, or ask me to search / list something."
-        yield {"type": "reply_delta", "text": reply}
-        msg = await _save_message(db, session_id, "assistant", reply)
-        yield {"type": "done", "assistant_message_id": msg["id"]}
-        return
+        tool = plan.get("tool") or ""
+        args = plan.get("args") or {}
+        if tool not in _tools._TOOL_FUNCS:
+            scratch.append({"tool": tool, "args": args, "result": {"ok": False, "message": "Unknown tool"}})
+            continue
 
-    yield {"type": "tool_call", "tool": tool, "args": args}
+        yield {"type": "tool_call", "tool": tool, "args": args}
 
-    # ---- Write tool → require confirmation ----
-    if _tools.is_write_tool(tool):
-        action_id = str(uuid.uuid4())
-        _PENDING[action_id] = {
-            "user_id": user_id,
-            "tool": tool,
-            "args": args,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        intent = _tools.human_intent(tool, args)
-        # Save an assistant message describing the pending action
-        pending_note = f"⚙️  Ready to: {intent}. Please confirm."
-        yield {"type": "confirm", "action_id": action_id,
-               "tool": tool, "args": args, "intent": intent}
-        yield {"type": "reply_delta", "text": pending_note}
-        msg = await _save_message(db, session_id, "assistant", pending_note)
-        yield {"type": "done", "assistant_message_id": msg["id"]}
-        return
+        # ---- Write → require confirmation ----
+        if _tools.needs_confirm(tool, args):
+            action_id = str(uuid.uuid4())
+            _PENDING[action_id] = {
+                "user_id": user_id,
+                "tool": tool,
+                "args": args,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            intent = _tools.human_intent(tool, args)
+            pending_note = f"⚙️  Ready to: {intent}. Please confirm."
+            yield {"type": "confirm", "action_id": action_id,
+                   "tool": tool, "args": args, "intent": intent}
+            yield {"type": "reply_delta", "text": pending_note}
+            msg = await _save_message(db, session_id, "assistant", pending_note)
+            yield {"type": "done", "assistant_message_id": msg["id"]}
+            return
 
-    # ---- Read tool → execute + stream nlg ----
-    result = await _tools.execute_tool(db, tool, args, user=user)
-    yield {"type": "tool_result", "tool": tool, "result": result}
+        # ---- Read → execute, feed result back to the planner ----
+        result = await _tools.execute_tool(db, tool, args, user=user)
+        yield {"type": "tool_result", "tool": tool, "result": result}
+        scratch.append({"tool": tool, "args": args, "result": result})
 
+    # Step budget used up → summarise what we have
+    last = scratch[-1] if scratch else {"tool": "-", "result": {}}
     collected: List[str] = []
     try:
-        async for event in _responder_stream(user_text, tool, result):
+        async for event in _responder_stream(user_text, last["tool"], {"steps": scratch}):
             if isinstance(event, TextDelta):
                 collected.append(event.content)
                 yield {"type": "reply_delta", "text": event.content}
             elif isinstance(event, StreamDone):
                 break
     except Exception as e:
-        yield {"type": "error", "message": f"LLM error: {e}"}
-
-    final = "".join(collected).strip() or (result.get("message") or "Done.")
+        yield {"type": "error", "message": f"LLM error: {_redact(e)}"}
+    final = "".join(collected).strip() or "Done."
     if not collected:
         yield {"type": "reply_delta", "text": final}
     msg = await _save_message(db, session_id, "assistant", final)

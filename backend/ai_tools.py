@@ -457,10 +457,14 @@ async def tool_create_order(
         if not it:
             unresolved.append(nm)
             continue
+        full = await db.items.find_one({"id": it["id"]}, {"_id": 0}) or it
+        variant = (row.get("variant") or "").strip() or await _last_variant(db, cust["id"], it["id"])
         resolved_items.append({
+            "product_name": full.get("product_name") or "",
             "item_id": it["id"],
-            "item_name": it.get("name"),
+            "item_name": full.get("name"),
             "quantity": qty,
+            "variant": variant or None,
             "description": row.get("description") or "",
         })
     if not resolved_items:
@@ -541,6 +545,242 @@ async def tool_mark_dispatch_delivered(
 
 
 # ----------------------------------------------------------- registry
+# ---------------------------------------------------------------------------
+# call_api — lets the assistant operate EVERY module through the app's own REST
+# API, executed in-process AS THE LOGGED-IN USER (their JWT), so the server's
+# normal page/add/edit/delete permission checks apply unchanged.
+# ---------------------------------------------------------------------------
+_API_BLOCK = re.compile(
+    r"^/api/(auth|users|permissions|settings|admin/backup|admin/login-attestations|ai/|voice/|pwa|notifications)"
+    r"|/import|/export|/template|/photo$|/slip$|^/api/$|^/api/ledger/(preview-pdf|email|whatsapp)|^/api/slip/"
+)
+# POSTs that only compute/preview — run without confirmation.
+_SAFE_POSTS = {"/api/estimates/compute", "/api/dispatch/match", "/api/transport/optimize", "/api/transport/geocode"}
+_API_CACHE: Dict[str, Any] = {}
+
+
+def _schema_brief(schema: Dict[str, Any], comps: Dict[str, Any], depth: int = 0) -> str:
+    if "$ref" in schema:
+        name = schema["$ref"].split("/")[-1]
+        sub = comps.get(name, {})
+        if depth >= 2:
+            return name
+        props = sub.get("properties") or {}
+        req = set(sub.get("required") or [])
+        inner = ", ".join(f"{k}{'*' if k in req else ''}:{_schema_brief(v, comps, depth + 1)}" for k, v in props.items())
+        return "{" + inner + "}"
+    if "anyOf" in schema:
+        return "|".join(_schema_brief(s, comps, depth) for s in schema["anyOf"] if s.get("type") != "null")
+    typ = schema.get("type", "any")
+    if typ == "array":
+        return "[" + _schema_brief(schema.get("items") or {}, comps, depth) + "]"
+    if "enum" in schema:
+        return "enum(" + "/".join(map(str, schema["enum"])) + ")"
+    return typ
+
+
+def _api_routes() -> List[Dict[str, Any]]:
+    if "routes" in _API_CACHE:
+        return _API_CACHE["routes"]
+    import server  # lazy: server imports this module
+    spec = server.app.openapi()
+    comps = (spec.get("components") or {}).get("schemas") or {}
+    routes = []
+    for path, ops in (spec.get("paths") or {}).items():
+        if not path.startswith("/api/") or _API_BLOCK.search(path):
+            continue
+        for method, op in ops.items():
+            m = method.upper()
+            if m not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                continue
+            qs = [p["name"] for p in op.get("parameters") or [] if p.get("in") == "query"]
+            body = ""
+            rb = (((op.get("requestBody") or {}).get("content") or {}).get("application/json") or {}).get("schema")
+            if rb:
+                body = " body" + _schema_brief(rb, comps)
+            elif op.get("requestBody"):
+                continue  # file uploads etc. — not usable from chat
+            desc = (op.get("summary") or "").strip()
+            line = f"{m} {path}" + (f" ?{','.join(qs)}" if qs else "") + body + (f"  — {desc}" if desc else "")
+            pat = "^" + re.sub(r"\\{[^/]+?\\}", "[^/]+", re.escape(path)) + "$"
+            routes.append({"method": m, "path": path, "re": re.compile(pat), "line": line})
+    _API_CACHE["routes"] = routes
+    return routes
+
+
+def api_catalog_prompt() -> str:
+    return "\n".join(r["line"] for r in _api_routes())
+
+
+def _match_route(method: str, path: str) -> Optional[Dict[str, Any]]:
+    for r in _api_routes():
+        if r["method"] == method and r["re"].match(path):
+            return r
+    return None
+
+
+def call_api_needs_confirm(args: Dict[str, Any]) -> bool:
+    m = str(args.get("method") or "GET").upper()
+    p = str(args.get("path") or "").split("?")[0]
+    return not (m == "GET" or (m == "POST" and p in _SAFE_POSTS))
+
+
+async def tool_call_api(db, method: str, path: str, body: Any = None, query: Optional[Dict[str, Any]] = None,
+                        summary: Optional[str] = None, user: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    import httpx
+    import server
+    if not user:
+        return {"ok": False, "message": "Not signed in."}
+    m = str(method or "GET").upper()
+    p = "/" + str(path or "").lstrip("/")
+    if "?" in p:
+        p, qstr = p.split("?", 1)
+        from urllib.parse import parse_qsl
+        query = {**dict(parse_qsl(qstr)), **(query or {})}
+    if not p.startswith("/api/"):
+        p = "/api" + p
+    if not _match_route(m, p):
+        return {"ok": False, "message": f"{m} {p} is not an allowed API for the assistant."}
+    token = server.create_token(user)
+    transport = httpx.ASGITransport(app=server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://assistant.internal", timeout=90) as c:
+        r = await c.request(m, p, params=query or None,
+                            json=body if m != "GET" and body is not None else None,
+                            headers={"Authorization": f"Bearer {token}"})
+    try:
+        data = r.json()
+    except ValueError:
+        data = r.text[:2000]
+    if r.status_code >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else data
+        return {"ok": False, "status": r.status_code, "message": str(detail)[:1500]}
+    if isinstance(data, list) and len(data) > 80:
+        data = {"total_rows": len(data), "first_80_rows": data[:80]}
+    return {"ok": True, "status": r.status_code, "data": data}
+
+
+async def _last_variant(db, customer_id: str, item_id: str) -> Optional[str]:
+    """Learned type: the variant this party used the last time for this item."""
+    o = await db.orders.find_one(
+        {"customer_id": customer_id, "items": {"$elemMatch": {"item_id": item_id, "variant": {"$nin": [None, ""]}}}},
+        {"_id": 0, "items": 1}, sort=[("created_at", -1)],
+    )
+    for it in (o or {}).get("items", []):
+        if it.get("item_id") == item_id and it.get("variant"):
+            return it["variant"]
+    return None
+
+
+async def tool_get_party_history(db, party_name: str, limit: int = 25) -> Dict[str, Any]:
+    """Learned profile of a party, computed from ALL its orders: which items,
+    how much, which type/variant, last rate/date, plus saved notes."""
+    cust = await _fuzzy_find_customer(db, party_name)
+    if not cust:
+        return {"ok": False, "message": f"No customer matches '{party_name}'."}
+    agg: Dict[str, Dict[str, Any]] = {}
+    n_orders = 0
+    async for o in db.orders.find({"customer_id": cust["id"]}, {"_id": 0, "items": 1, "created_at": 1, "order_date": 1}).sort("created_at", 1):
+        n_orders += 1
+        when = (o.get("order_date") or o.get("created_at") or "")[:10]
+        for it in o.get("items") or []:
+            key = it.get("item_name") or it.get("product_name") or "?"
+            a = agg.setdefault(key, {"item": key, "times": 0, "total_qty": 0, "variants": {}, "last_date": "", "last_qty": 0, "last_rate": None})
+            q = int(it.get("quantity") or 0)
+            a["times"] += 1
+            a["total_qty"] += q
+            a["last_date"], a["last_qty"] = when, q
+            if it.get("rate") is not None:
+                a["last_rate"] = it.get("rate")
+            if it.get("variant"):
+                a["variants"][it["variant"]] = a["variants"].get(it["variant"], 0) + 1
+    rows = sorted(agg.values(), key=lambda r: (-r["times"], -r["total_qty"]))[: max(1, int(limit or 25))]
+    for r in rows:
+        r["variants"] = ", ".join(f"{k} ({v}x)" for k, v in sorted(r["variants"].items(), key=lambda kv: -kv[1])) or "-"
+    notes = await db.ai_memory.find({"customer_id": cust["id"]}, {"_id": 0, "note": 1, "item_name": 1, "created_at": 1}).sort("created_at", -1).to_list(30)
+    return {"ok": True, "party": cust.get("name"), "orders_count": n_orders, "distinct_items": len(agg),
+            "preferences": cust.get("preferences") or {}, "items": rows, "saved_notes": notes}
+
+
+async def tool_get_item_buyers(db, item_name: str, limit: int = 15) -> Dict[str, Any]:
+    """Which parties buy an item, how much and which type — learned from orders."""
+    it = await _fuzzy_find_item(db, item_name)
+    if not it:
+        return {"ok": False, "message": f"No item matches '{item_name}'."}
+    pipe = [
+        {"$match": {"items.item_id": it["id"]}},
+        {"$unwind": "$items"},
+        {"$match": {"items.item_id": it["id"]}},
+        {"$group": {"_id": "$customer_name", "times": {"$sum": 1}, "total_qty": {"$sum": "$items.quantity"},
+                    "last_date": {"$max": "$created_at"}, "variants": {"$addToSet": "$items.variant"}}},
+        {"$sort": {"total_qty": -1}},
+        {"$limit": max(1, int(limit or 15))},
+    ]
+    rows = []
+    async for r in db.orders.aggregate(pipe):
+        rows.append({"party": r["_id"], "times": r["times"], "total_qty": r["total_qty"],
+                     "last_date": (r.get("last_date") or "")[:10],
+                     "variants": ", ".join(v for v in r.get("variants") or [] if v) or "-"})
+    notes = await db.ai_memory.find({"item_id": it["id"]}, {"_id": 0, "note": 1, "party_name": 1}).to_list(20)
+    return {"ok": True, "item": it.get("name"), "buyers": rows, "saved_notes": notes}
+
+
+def _close_name(query: str, name: Optional[str]) -> bool:
+    """Only link a memory to a record when the names really match."""
+    q, n = (query or "").strip().lower(), (name or "").strip().lower()
+    if not q or not n:
+        return False
+    if len(q) >= 3 and q in n:
+        return True
+    return bool(_RF_OK and fuzz.token_sort_ratio(q, n) >= 85)
+
+
+async def tool_save_memory(db, note: str, party_name: Optional[str] = None,
+                           item_name: Optional[str] = None) -> Dict[str, Any]:
+    """Remember something the user told the assistant (party-wise / item-wise)."""
+    note = (note or "").strip()
+    if not note:
+        return {"ok": False, "message": "Nothing to remember."}
+    doc: Dict[str, Any] = {"id": str(uuid.uuid4()), "note": note[:1000], "created_at": _now_iso(),
+                           "customer_id": None, "party_name": None, "item_id": None, "item_name": None}
+    if party_name:
+        cust = await _fuzzy_find_customer(db, party_name)
+        ok = cust and _close_name(party_name, cust.get("name"))
+        doc["customer_id"] = cust["id"] if ok else None
+        doc["party_name"] = cust.get("name") if ok else party_name.strip()
+    if item_name:
+        it = await _fuzzy_find_item(db, item_name)
+        ok = it and _close_name(item_name, it.get("name"))
+        doc["item_id"] = it["id"] if ok else None
+        doc["item_name"] = it.get("name") if ok else item_name.strip()
+    await db.ai_memory.insert_one(dict(doc))
+    doc.pop("_id", None)
+    where = " / ".join(x for x in [doc["party_name"], doc["item_name"]] if x) or "general"
+    return {"ok": True, "saved": doc, "message": f"Saved to memory ({where})."}
+
+
+async def tool_recall_memory(db, query: Optional[str] = None, party_name: Optional[str] = None,
+                             limit: int = 30) -> Dict[str, Any]:
+    """Search what the assistant has been told before."""
+    flt: Dict[str, Any] = {}
+    if party_name:
+        cust = await _fuzzy_find_customer(db, party_name)
+        flt["customer_id"] = cust["id"] if cust else "__none__"
+    if query:
+        rx = {"$regex": re.escape(query.strip()), "$options": "i"}
+        flt["$or"] = [{"note": rx}, {"party_name": rx}, {"item_name": rx}]
+    rows = await db.ai_memory.find(flt, {"_id": 0}).sort("created_at", -1).to_list(max(1, int(limit or 30)))
+    return {"ok": True, "count": len(rows), "notes": rows}
+
+
+async def recent_memory_lines(db, limit: int = 60) -> List[str]:
+    rows = await db.ai_memory.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
+    out = []
+    for r in rows:
+        tag = " / ".join(x for x in [r.get("party_name"), r.get("item_name")] if x)
+        out.append(f"- [{tag or 'general'}] {r.get('note')}")
+    return out
+
+
 TOOL_SPECS: List[Dict[str, Any]] = [
     {
         "name": "list_pending_orders",
@@ -590,11 +830,41 @@ TOOL_SPECS: List[Dict[str, Any]] = [
         "is_write": True,
     },
     {
+        "name": "get_party_history",
+        "description": "Learned party profile from ALL past orders: which items they take, total & last qty, which type/variant, last rate, plus saved notes. Use for 'what does X usually take', 'same as last time', or before an order when unsure.",
+        "args": {"party_name": "string (required)", "limit": "integer (default 25)"},
+        "is_write": False,
+    },
+    {
+        "name": "get_item_buyers",
+        "description": "Which parties buy an item, how much, which type/variant — learned from orders.",
+        "args": {"item_name": "string (required)", "limit": "integer (default 15)"},
+        "is_write": False,
+    },
+    {
+        "name": "save_memory",
+        "description": "Remember a fact/preference/instruction the user tells you, optionally tagged to a party and/or item (e.g. 'AMK Traders always wants Type B side stands'). Saves immediately, no confirmation.",
+        "args": {"note": "string (required, the fact in clear words)", "party_name": "string (optional)", "item_name": "string (optional)"},
+        "is_write": False,
+    },
+    {
+        "name": "recall_memory",
+        "description": "Search notes the user told you earlier (by text and/or party).",
+        "args": {"query": "string (optional)", "party_name": "string (optional)", "limit": "integer (default 30)"},
+        "is_write": False,
+    },
+    {
+        "name": "call_api",
+        "description": "Operate ANY module of the software through its REST API (see API catalog) as the current user — their own permissions apply. GET runs immediately; POST/PUT/PATCH/DELETE ask the user to confirm first. Look up ids with GET calls first (e.g. GET /api/customers/search?q=...). Fields marked * are required.",
+        "args": {"method": "GET|POST|PUT|PATCH|DELETE", "path": "e.g. /api/orders/{id} with real ids", "query": "object (optional query params)", "body": "object (JSON body for writes)", "summary": "string — one-line plain description of the change (for writes; shown on the confirm banner)"},
+        "is_write": False,
+    },
+    {
         "name": "create_order",
         "description": "WRITE: create a new Pending order for a customer. Requires user confirmation. items = [{item_name, quantity}].",
         "args": {
             "party_name": "string (required)",
-            "items": "array of {item_name:string, quantity:integer}",
+            "items": "array of {item_name:string, quantity:integer, variant:string (optional; omit to reuse the party's last type)}",
             "notes": "string (optional)",
         },
         "is_write": True,
@@ -628,9 +898,85 @@ _TOOL_FUNCS: Dict[str, Callable] = {
     "list_overdue_parties": tool_list_overdue_parties,
     "record_payment": tool_record_payment,
     "create_order": tool_create_order,
+    "call_api": tool_call_api,
+    "get_party_history": tool_get_party_history,
+    "get_item_buyers": tool_get_item_buyers,
+    "save_memory": tool_save_memory,
+    "recall_memory": tool_recall_memory,
     "add_customer": tool_add_customer,
     "mark_dispatch_delivered": tool_mark_dispatch_delivered,
 }
+
+
+# Permission each legacy write tool needs (same keys the REST endpoints use).
+_WRITE_PERMS = {"create_order": "add:orders", "record_payment": "add:customerLedger",
+                "add_customer": "add:customers", "mark_dispatch_delivered": "edit:orders"}
+
+
+# Page access (sidebar keys) a user needs for the assistant to touch a module.
+# Any one listed key is enough. Unlisted API areas → admin only.
+_PAGE_BY_PREFIX = [
+    ("/api/admin/dispatch-ledger", ("dispatchLedger",)),
+    ("/api/admin/activity-logs", ("adminSettings", "loginAudit")),
+    ("/api/dashboard", ("dashboard", "orders")),
+    ("/api/orders", ("orders", "newOrder")),
+    ("/api/dispatch", ("dispatch", "dispatchLedger")),
+    ("/api/estimates", ("estimates",)),
+    ("/api/customers", ("customers", "orders", "newOrder")),
+    ("/api/payments", ("customers", "dispatchLedger")),
+    ("/api/sale-returns", ("customers", "orders")),
+    ("/api/products", ("products", "orders", "newOrder")),
+    ("/api/items", ("products", "orders", "newOrder", "dispatch", "estimates")),
+    ("/api/raw-materials", ("rawMaterials",)),
+    ("/api/suppliers", ("suppliers", "vendorLedger", "purchaseCenter")),
+    ("/api/supplier-", ("vendorLedger", "purchaseCenter", "suppliers")),
+    ("/api/purchase-returns", ("vendorLedger", "purchaseCenter")),
+    ("/api/vendor-price-lists", ("vendorPriceLists",)),
+    ("/api/price-lists", ("priceLists",)),
+    ("/api/reports", ("dailyReport",)),
+    ("/api/transport", ("dailyReport",)),
+    ("/api/rail-crossings", ("dailyReport",)),
+    ("/api/flyovers", ("dailyReport",)),
+]
+_PAGE_BY_TOOL = {
+    "list_pending_orders": ("orders",), "list_todays_dispatches": ("dispatch", "dispatchLedger", "dailyReport"),
+    "get_ledger_balance": ("customers",), "search_customers": ("customers", "orders", "newOrder"),
+    "get_product_info": ("products", "orders", "newOrder"), "list_overdue_parties": ("customers",),
+    "get_party_history": ("orders", "customers"), "get_item_buyers": ("orders", "products"),
+    "record_payment": ("customers", "dispatchLedger"), "create_order": ("orders", "newOrder"),
+    "add_customer": ("customers",), "mark_dispatch_delivered": ("dispatch", "dispatchLedger", "orders"),
+}
+
+
+def _user_pages(user: Dict[str, Any]) -> Optional[set]:
+    """None = unrestricted (admin)."""
+    if (user or {}).get("role") == "admin":
+        return None
+    import server
+    perms = user.get("permissions")
+    return set(perms if isinstance(perms, list) else server.DEFAULT_USER_PERMISSIONS)
+
+
+def page_allowed(user: Dict[str, Any], name: str, args: Dict[str, Any]) -> bool:
+    pages = _user_pages(user)
+    if pages is None:
+        return True
+    if name == "call_api":
+        p = "/" + str((args or {}).get("path") or "").split("?")[0].lstrip("/")
+        if not p.startswith("/api/"):
+            p = "/api" + p
+        for prefix, keys in _PAGE_BY_PREFIX:
+            if p.startswith(prefix):
+                return bool(pages & set(keys))
+        return False
+    keys = _PAGE_BY_TOOL.get(name)
+    return True if keys is None else bool(pages & set(keys))
+
+
+def needs_confirm(name: str, args: Dict[str, Any]) -> bool:
+    if name == "call_api":
+        return call_api_needs_confirm(args or {})
+    return is_write_tool(name)
 
 
 def is_write_tool(name: str) -> bool:
@@ -647,9 +993,15 @@ async def execute_tool(
     fn = _TOOL_FUNCS.get(name)
     if not fn:
         return {"ok": False, "message": f"Unknown tool: {name}"}
+    if not page_allowed(user or {}, name, args or {}):
+        return {"ok": False, "message": "You don't have access to this section. Ask an admin to grant page access."}
     try:
-        # Only pass `user` to write tools
-        if is_write_tool(name):
+        if name in _WRITE_PERMS:
+            import server
+            if not server.has_action_permission(user or {}, _WRITE_PERMS[name]):
+                return {"ok": False, "message": "You don't have permission for this. Ask an admin to grant access."}
+        # Only pass `user` to write tools (and call_api, which acts as the user)
+        if is_write_tool(name) or name == "call_api":
             return await fn(db, **(args or {}), user=user)
         return await fn(db, **(args or {}))
     except TypeError as e:
@@ -662,6 +1014,8 @@ async def execute_tool(
 def human_intent(name: str, args: Dict[str, Any]) -> str:
     """Short one-line description of what a write tool would do — shown
     on the confirmation banner in the chatbot."""
+    if name == "call_api":
+        return str(args.get("summary") or f"{args.get('method')} {args.get('path')}")
     if name == "record_payment":
         return f"Record ₹{args.get('amount')} payment from {args.get('party_name')} ({args.get('mode', 'Cash')})"
     if name == "create_order":

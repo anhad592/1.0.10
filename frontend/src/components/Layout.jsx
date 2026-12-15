@@ -10,7 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import LanguageSwitcher from "@/components/LanguageSwitcher";
 import BrandMark from "@/components/BrandMark";
-import VoiceAgent from "@/components/VoiceAgent";
+import AIChatbot from "@/components/AIChatbot";
 import { APP_VERSION } from "@/constants/version";
 import NotificationCenter from "@/components/NotificationCenter";
 
@@ -199,7 +199,7 @@ export default function Layout() {
           <Outlet />
         </main>
       </div>
-      <VoiceAgent />
+      <AIChatbot />
     </div>
   );
 }

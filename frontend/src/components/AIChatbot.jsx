@@ -17,12 +17,42 @@ import {
   Check,
   AlertTriangle,
   Wrench,
+  ImagePlus,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+
+/** Downscale a picked/pasted screenshot to max 2048px JPEG → data URL. */
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith("image/")) {
+      reject(new Error("Please choose an image (screenshot or photo)."));
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 2048 / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not read that image."));
+    };
+    img.src = url;
+  });
+}
 
 /** Try to init Web Speech API on component mount. Returns null if unsupported. */
 function makeRecognizer(onInterim, onFinal, onEnd) {
@@ -60,6 +90,16 @@ export default function AIChatbot() {
   const [loadingSession, setLoadingSession] = useState(false);
   const [listening, setListening] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState(null);
+  const [attachedImage, setAttachedImage] = useState(null); // data URL
+  const fileRef = useRef(null);
+
+  const attachFile = async (file) => {
+    try {
+      setAttachedImage(await readImageFile(file));
+    } catch (e) {
+      toast.error(String(e.message || e));
+    }
+  };
   // pendingConfirm = {action_id, tool, args, intent}
   const scrollRef = useRef(null);
   const abortRef = useRef(null);
@@ -275,19 +315,26 @@ export default function AIChatbot() {
 
   const sendText = async (text) => {
     const t = (text || "").trim();
-    if (!t || streaming) return;
+    const img = attachedImage;
+    if ((!t && !img) || streaming) return;
     setInput("");
+    setAttachedImage(null);
     setPendingConfirm(null);
     setMessages((prev) => [
       ...prev,
       {
         id: `u-${Date.now()}`,
         role: "user",
-        content: t,
+        content: t || (img ? "Create an order from this screenshot" : ""),
+        image: img || undefined,
         created_at: new Date().toISOString(),
       },
     ]);
-    await streamRequest({ session_id: activeSessionId, message: t });
+    await streamRequest({
+      session_id: activeSessionId,
+      message: t,
+      ...(img ? { image_base64: img } : {}),
+    });
   };
 
   const sendMessage = () => sendText(input);
@@ -356,7 +403,7 @@ export default function AIChatbot() {
         <button
           onClick={() => setOpen(true)}
           data-testid="ai-chatbot-fab"
-          className="fixed z-[55] bottom-[calc(11rem+env(safe-area-inset-bottom))] right-[calc(1.25rem+env(safe-area-inset-right))] sm:bottom-[calc(6rem+env(safe-area-inset-bottom))] sm:right-[calc(1.5rem+env(safe-area-inset-right))] h-14 w-14 rounded-full bg-gradient-to-br from-[#E65100] to-[#c94300] text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center border-2 border-white"
+          className="fixed z-[55] bottom-[calc(6rem+env(safe-area-inset-bottom))] right-[calc(1.25rem+env(safe-area-inset-right))] sm:bottom-[calc(1.5rem+env(safe-area-inset-bottom))] sm:right-[calc(1.5rem+env(safe-area-inset-right))] h-14 w-14 rounded-full bg-gradient-to-br from-[#E65100] to-[#c94300] text-white shadow-lg hover:shadow-xl hover:scale-105 transition-all flex items-center justify-center border-2 border-white"
           aria-label="Open AI assistant"
         >
           <Sparkles className="w-6 h-6" />
@@ -366,7 +413,7 @@ export default function AIChatbot() {
       {open && (
         <div
           data-testid="ai-chatbot-panel"
-          className="fixed z-[55] bottom-4 right-4 w-[440px] max-w-[calc(100vw-1.5rem)] h-[680px] max-h-[calc(100vh-1.5rem)] bg-white rounded-lg shadow-2xl border border-slate-300 flex flex-col overflow-hidden"
+          className="fixed z-[65] bottom-4 right-4 w-[440px] max-w-[calc(100vw-1.5rem)] h-[680px] max-h-[calc(100vh-1.5rem)] bg-white rounded-lg shadow-2xl border border-slate-300 flex flex-col overflow-hidden"
         >
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-3 bg-slate-900 text-white">
@@ -515,7 +562,54 @@ export default function AIChatbot() {
 
           {/* Input row */}
           <div className="border-t border-slate-200 p-3 bg-white">
+            {attachedImage && (
+              <div
+                className="mb-2 flex items-center gap-2 rounded-md border border-orange-200 bg-orange-50 p-1.5"
+                data-testid="ai-chatbot-image-preview"
+              >
+                <img
+                  src={attachedImage}
+                  alt="Attached screenshot"
+                  className="h-12 w-12 rounded object-cover border border-orange-200"
+                />
+                <span className="flex-1 text-xs text-slate-700">
+                  Screenshot attached — add the party name or just press send
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAttachedImage(null)}
+                  data-testid="ai-chatbot-image-remove-btn"
+                  className="p-1 text-slate-500 hover:text-red-600"
+                  title="Remove screenshot"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
             <div className="flex items-center gap-2">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                data-testid="ai-chatbot-image-input"
+                onChange={(e) => {
+                  const f = e.target.files && e.target.files[0];
+                  if (f) attachFile(f);
+                  e.target.value = "";
+                }}
+              />
+              <Button
+                type="button"
+                onClick={() => fileRef.current && fileRef.current.click()}
+                disabled={streaming}
+                variant="outline"
+                data-testid="ai-chatbot-image-btn"
+                title="Share a screenshot to create an order"
+                className="rounded-sm shrink-0 border-slate-300"
+              >
+                <ImagePlus className="w-4 h-4" />
+              </Button>
               {supportsSpeech && (
                 <Button
                   onClick={toggleMic}
@@ -539,6 +633,14 @@ export default function AIChatbot() {
               <Input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const items = Array.from(e.clipboardData?.items || []);
+                  const imgItem = items.find((it) => it.type.startsWith("image/"));
+                  if (imgItem) {
+                    e.preventDefault();
+                    attachFile(imgItem.getAsFile());
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -566,7 +668,7 @@ export default function AIChatbot() {
               ) : (
                 <Button
                   onClick={sendMessage}
-                  disabled={!input.trim()}
+                  disabled={!input.trim() && !attachedImage}
                   data-testid="ai-chatbot-send-btn"
                   className="bg-[#E65100] hover:bg-[#CC4800] text-white rounded-sm"
                 >
@@ -575,7 +677,7 @@ export default function AIChatbot() {
               )}
             </div>
             <p className="text-[10px] text-slate-400 mt-1.5 text-center">
-              Powered by GPT · Writes always ask for confirmation.
+              Powered by Gemini · Share a screenshot to add an order · Writes always ask for confirmation.
             </p>
           </div>
         </div>
@@ -661,6 +763,14 @@ function MessageBubble({ m }) {
             : "bg-slate-100 text-slate-900"
         }`}
       >
+        {m.image && (
+          <img
+            src={m.image}
+            alt="Shared screenshot"
+            data-testid="ai-chatbot-msg-image"
+            className="mb-1.5 max-h-48 rounded border border-slate-600 object-contain"
+          />
+        )}
         {m.content}
       </div>
     </div>

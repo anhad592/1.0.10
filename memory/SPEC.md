@@ -3,11 +3,25 @@ Code copied unchanged from repo 1.0.8 (CRA/craco React frontend in /app/frontend
 Original repo notes: memory/PRD_original_1.0.8.md.
 
 ## Deviations from the original
-- Fresh DB: seed creates ONLY `admin` (password from backend/.env ADMIN_INITIAL_PASSWORD). The original's `user`/`user123` and `JK1`/`jk1123` demo seeds were removed. Default products + 388 item SKUs still auto-seed (original behaviour).
+- Fresh DB: seed creates `admin` (ADMIN_INITIAL_PASSWORD) and the original operator `user`/`user123` (USER_INITIAL_PASSWORD). The original JK1 demo seed was removed. Default products + 388 item SKUs auto-seed (original behaviour).
 - Login OTP emails go via Emergent managed email (backend/emailer.py, sender name "JK Products") instead of Gmail SMTP; recipient = backup settings send_to, else the user's email. OTP code is also logged server-side (original behaviour). Daily backup email still uses Gmail SMTP settings (unconfigured by default).
-- AI chatbot uses EMERGENT_LLM_KEY (same as original).
+- AI chatbot + ledger/dispatch summaries use Google Gemini (`gemini-3-flash-preview`) with the owner's own GEMINI_API_KEY (ai_service.py). Voice agent + speech-to-text still use EMERGENT_LLM_KEY. The owner's key has no quota for gemini-3.1-pro-preview (429).
 - package.json gained `"dev": "craco start"` so supervisor's `yarn dev` runs CRA.
 
 ## Auth
 POST /api/auth/login {email: email-or-username, password} → {token,user} or {otp_required, challenge_id}. Bearer token in localStorage `foms_token`. Roles admin/user with per-module page access + add/edit/delete permissions.
 Routes: /login, dashboard, customers, products, orders, new order, dispatch, dispatch ledger, /reports/daily (Transport tab inside), ledgers, price lists, purchase center, admin users/settings (Backup & Restore).
+
+## AI chatbot screenshot → order (added)
+- Chatbot (floating "AI" panel, components/AIChatbot.jsx) has an image button (testid ai-chatbot-image-btn) + paste support. The image is downscaled client-side and sent as `image_base64` in POST /api/ai/chat/stream.
+- Backend ai_service.agent_stream → prepare_image (Pillow, ≤2048px JPEG) → Gemini planner reads party + items from the image → proposes create_order → user must Confirm (existing confirmation flow) before the order is written.
+- Test fixture image: /app/tests/fixtures/order_screenshot.png (party ARUN SPRING, items SEAT KUNDA GLAMOUR ZIG ZAG BS6 FIX (H) PC ×50, SIDE STAND TVS RADEON ×20).
+
+## AI assistant — full control + learning (added)
+- Chatbot = general-purpose AI (any topic) + factory operator. Multi-step agent (ai_service.agent_stream, MAX_AGENT_STEPS=6): planner (Gemini) picks a tool, sees results, chains more tools, then replies.
+- `call_api` tool (ai_tools.py) operates EVERY module via the app's own REST API in-process (httpx ASGITransport) using a JWT for the logged-in user → server permission checks apply. Catalog auto-built from OpenAPI (114 routes); blocked: auth/users/permissions/settings/backup/attestations/ai/voice/import/export.
+- GET (and compute-only POSTs) run immediately; POST/PUT/PATCH/DELETE always need the user's Confirm.
+- Per-user rights: page access (user.permissions or DEFAULT_USER_PERMISSIONS) checked per tool/API prefix (_PAGE_BY_PREFIX/_PAGE_BY_TOOL); legacy write tools check add:/edit: keys (_WRITE_PERMS). Admin unrestricted.
+- Learning: get_party_history / get_item_buyers compute from all orders (items, qty, variant/type, last rate/date); save_memory / recall_memory store notes in `ai_memory` (party/item tagged; linked only on close name match); recent 60 notes injected into planner prompt. create_order reuses the party's last variant per item.
+- Gemini free-tier 429s: auto retry (2/5/10s) then friendly message.
+- AI Voice button removed from Layout (VoiceAgent.jsx kept, unmounted). AIChatbot mounted in Layout (testid ai-chatbot-fab).

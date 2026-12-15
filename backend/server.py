@@ -686,6 +686,11 @@ async def seed_db():
                  "password": hash_password(os.environ["ADMIN_INITIAL_PASSWORD"]), "role": "admin", "otp_login": False, "created_at": now_iso()}
         await db.users.insert_one(admin)
         logger.info("Seeded default admin user")
+    # Original 1.0.8 operator account — created once if missing (password from env).
+    if await db.users.count_documents({"username": "user"}) == 0 and os.environ.get("USER_INITIAL_PASSWORD"):
+        await db.users.insert_one({"id": str(uuid.uuid4()), "email": "user@factory.com", "username": "user", "name": "Operator",
+                                   "password": hash_password(os.environ["USER_INITIAL_PASSWORD"]), "role": "user", "otp_login": False, "created_at": now_iso()})
+        logger.info("Seeded default operator user")
     else:
         # Backfill otp_login only where the field is missing (preserve any
         # admin-chosen ON/OFF value). Default OFF — the feature is optional.
@@ -8312,8 +8317,9 @@ from fastapi.responses import StreamingResponse
 
 class AIChatRequest(BaseModel):
     session_id: Optional[str] = None
-    message: str
+    message: str = ""
     confirm_action_id: Optional[str] = None
+    image_base64: Optional[str] = None  # optional screenshot (raw base64 or data URL)
 
 
 class AICancelRequest(BaseModel):
@@ -8344,6 +8350,7 @@ async def ai_chat_stream(
             async for evt in _ai.agent_stream(
                 db, user, body.session_id, body.message,
                 confirm_action_id=body.confirm_action_id,
+                image_base64=body.image_base64,
             ):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         except Exception as e:
