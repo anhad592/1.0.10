@@ -1355,6 +1355,31 @@ async def run_backup_now(admin=Depends(require_users_admin)):
     return await backup_mod.run_backup_now(db)
 
 
+AI_LEARNING_COLLECTIONS = {
+    "ai_memory": "Things you told the AI",
+    "ai_item_aliases": "Learned party item names",
+    "ai_chat_sessions": "AI chats",
+    "ai_chat_messages": "AI chat messages",
+}
+
+
+@api_router.get("/admin/backup/ai-summary")
+async def backup_ai_summary(admin=Depends(require_users_admin)):
+    """What AI learning data is included in every backup (counts)."""
+    return {"items": [{"collection": c, "label": lbl, "count": await _main_db[c].count_documents({})}
+                      for c, lbl in AI_LEARNING_COLLECTIONS.items()]}
+
+
+@api_router.get("/admin/backup/download")
+async def download_backup(admin=Depends(require_users_admin)):
+    """Full backup ZIP (all data incl. AI memory/learning) as a file download."""
+    from fastapi.responses import Response as _Resp
+    blob = await backup_mod._dump_all_collections(_main_db)
+    fname = f"jk-backup-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.zip"
+    return _Resp(content=blob, media_type="application/zip",
+                 headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
 @api_router.post("/admin/backup/restore")
 async def restore_backup(file: UploadFile = File(...), admin=Depends(require_users_admin)):
     """Replace the entire database with the contents of the uploaded ZIP.

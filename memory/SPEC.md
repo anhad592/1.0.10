@@ -1,4 +1,4 @@
-# JK Products — Factory Order Management ERP (clone of github.com/anhad592/1.0.8)
+# JK Products — Factory Order Management ERP (clone of github.com/anhad592/1.0.8, now v1.0.9)
 Code copied unchanged from repo 1.0.8 (CRA/craco React frontend in /app/frontend, FastAPI monolith /app/backend/server.py).
 Original repo notes: memory/PRD_original_1.0.8.md.
 
@@ -31,3 +31,7 @@ Routes: /login, dashboard, customers, products, orders, new order, dispatch, dis
 - Resolution (ai_tools.resolve_order_rows): explicit item_id → learned party alias → learned global alias → fuzzy(AI guess) → fuzzy(written).
 - Before confirm, chat shows preview rows (testids ai-order-preview, ai-order-row-{i}, -change-btn-, -search-, -option-{i}-{itemId}, -source-). User can "Change" the item; Confirm sends `item_overrides` {index: item_id} → order created with the corrected item and alias learned with weight 3 (corrected=true). Every confirmed AI order learns aliases (weight 1).
 - Chat correction: tool teach_item_alias ("X party jab 'abc' likhe to matlab ITEM"); list_item_aliases shows what's learned. get_party_history includes learned_item_names.
+
+## Backup includes AI learning (added)
+- Backup ZIP dumps every collection, so ai_memory, ai_item_aliases, ai_chat_sessions, ai_chat_messages are always included; restore reloads them.
+- New: GET /api/admin/backup/download (admin, full ZIP file) + GET /api/admin/backup/ai-summary (counts). Settings → Backup & Restore shows "AI memory & learning" counts (testid backup-ai-summary) and a "Download backup" button (testid backup-download-btn). Daily emailed backup still needs Gmail settings.

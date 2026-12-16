@@ -12,6 +12,8 @@ import {
   Mail,
   Clock,
   KeyRound,
+  Download,
+  Brain,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,6 +55,43 @@ export default function BackupRestore() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [aiSummary, setAiSummary] = useState([]);
+
+  const loadAiSummary = async () => {
+    try {
+      const { data } = await api.get("/admin/backup/ai-summary");
+      setAiSummary(data.items || []);
+    } catch (_) {
+      setAiSummary([]);
+    }
+  };
+  useEffect(() => {
+    loadAiSummary();
+  }, []);
+
+  const downloadNow = async () => {
+    setDownloading(true);
+    const tid = toast.loading("Preparing backup file…");
+    try {
+      const res = await api.get("/admin/backup/download", { responseType: "blob" });
+      const cd = res.headers?.["content-disposition"] || "";
+      const m = cd.match(/filename="?([^"]+)"?/);
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = m ? m[1] : "jk-backup.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`Backup downloaded (${fmtBytes(res.data.size)})`, { id: tid });
+    } catch (e) {
+      toast.error("Backup download failed", { id: tid });
+    } finally {
+      setDownloading(false);
+    }
+  };
   const [restoring, setRestoring] = useState(false);
   const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const [pendingFile, setPendingFile] = useState(null);
@@ -176,6 +215,7 @@ export default function BackupRestore() {
       });
       const total = data.total_collections || 0;
       toast.success(`Restore complete — ${total} collection(s) reloaded`, { id: tid });
+      loadAiSummary();
       setRestoreConfirmOpen(false);
       setPendingFile(null);
       if (fileRef.current) fileRef.current.value = "";
@@ -355,8 +395,46 @@ export default function BackupRestore() {
           </Button>
         </div>
 
+        {/* AI learning included in every backup */}
+        <div className="border-t border-slate-100 pt-4" data-testid="backup-ai-summary">
+          <div className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
+            <Brain className="w-4 h-4 text-blue-600" /> AI memory &amp; learning — included in every backup
+          </div>
+          <p className="text-xs text-slate-500 mt-1">
+            Everything you told the AI, the party-wise item names it learned, and all AI chats are saved
+            in every backup automatically and come back when you restore.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {aiSummary.map((it) => (
+              <span
+                key={it.collection}
+                data-testid={`backup-ai-count-${it.collection}`}
+                className="text-xs rounded-sm border border-blue-200 bg-blue-50 px-2 py-1 text-blue-800"
+              >
+                {it.label}: <span className="font-bold">{it.count}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+
         {/* Manual actions */}
-        <div className="border-t border-slate-100 pt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="border-t border-slate-100 pt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="rounded-sm border border-slate-200 p-3">
+            <div className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
+              <Download className="w-4 h-4 text-blue-600" /> Download backup
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Save a full backup ZIP (all data + AI learning) to this device.
+            </p>
+            <Button
+              onClick={downloadNow}
+              disabled={downloading}
+              data-testid="backup-download-btn"
+              className="mt-3 w-full bg-blue-600 hover:bg-blue-700 text-white rounded-sm h-9 font-bold"
+            >
+              {downloading ? "Preparing…" : "Download backup"}
+            </Button>
+          </div>
           <div className="rounded-sm border border-slate-200 p-3">
             <div className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
               <Play className="w-4 h-4 text-emerald-600" /> Backup now
